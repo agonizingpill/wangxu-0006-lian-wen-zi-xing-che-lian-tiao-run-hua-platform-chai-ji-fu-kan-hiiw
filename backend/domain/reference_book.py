@@ -2,6 +2,7 @@
 from core.errors import DomainError
 from domain.bench_policy import Code, MIN_REFERENCE_BATCHES, MIN_TRACES
 from domain.bench_registry import bench, fixture
+from domain.reference_state import active_reference_rows, batch_revoked
 from domain.signals import TorqueSignal, check_conditions
 
 
@@ -10,19 +11,16 @@ class ReferenceTrace(TorqueSignal):
 
 
 def reference_rows(conn, code, revision):
-    return conn.execute(
-        """
-        SELECT trace_code,batch_code,rpm,tension_n,start_nm,steady_nm,ripple_nm
-        FROM reference_traces WHERE bench_code=%s AND revision=%s ORDER BY trace_code
-        """,
-        (code, revision),
-    ).fetchall()
+    """Active traces only: revoked standard-sample batches never enter scoring or freezing."""
+    return active_reference_rows(conn, code, revision)
 
 
 def add_reference_batch(conn, code, revision, batch_code, traces, actor):
     setting = fixture(conn, code, revision, lock=True)
     if setting["frozen_at"] is not None:
         raise DomainError(409, "Reference traces are locked for a frozen fixture")
+    if batch_revoked(conn, batch_code) is not None:
+        raise DomainError(409, "Reference batch has been revoked and cannot enter new profiles")
     for trace in traces:
         check_conditions(setting, trace)
     with conn.cursor() as cursor:

@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 
 from core.errors import DomainError
 from domain.bench_policy import BEARING_PLAY_UM, Cause, Code, Phase
+from domain.recall import run_under_recall
 from domain.torque_log import run_record
 
 
@@ -49,6 +50,9 @@ def seal(conn, code, body, actor):
     run = run_record(conn, code, lock=True)
     if run["phase"] != Phase.REVIEWED:
         raise DomainError(409, "Sealing requires a recorded teardown inspection")
+    # From the revocation point on, an implicated run cannot be put into a new bag.
+    if run_under_recall(conn, code) is not None:
+        raise DomainError(409, "Run is tied to a revoked reference batch and cannot be sealed into a new bag")
     investigator = conn.execute(
         "SELECT inspected_by FROM bench_teardowns WHERE run_code=%s", (code,),
     ).fetchone()
@@ -69,4 +73,13 @@ def dossier(conn, code):
     run = run_record(conn, code)
     record = conn.execute("SELECT * FROM bench_teardowns WHERE run_code=%s", (code,)).fetchone()
     pack = conn.execute("SELECT * FROM sealed_run_packets WHERE run_code=%s", (code,)).fetchone()
-    return {"run": code, "lubricant_batch": run["lubricant_batch"], "phase": run["phase"], "teardown": record, "packet": pack}
+    finding = conn.execute(
+        "SELECT novelty_margin,active_traces,profile_digest,revoked_at FROM torque_findings WHERE run_code=%s",
+        (code,),
+    ).fetchone()
+    return {
+        "run": code, "lubricant_batch": run["lubricant_batch"], "phase": run["phase"],
+        "teardown": record, "packet": pack, "finding": finding,
+        "score_suspended": finding is not None and finding["revoked_at"] is not None,
+        "bag_suspended": pack is not None and pack["revoked_at"] is not None,
+    }

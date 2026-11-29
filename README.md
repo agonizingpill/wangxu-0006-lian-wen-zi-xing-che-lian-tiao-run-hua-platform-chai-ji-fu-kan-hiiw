@@ -18,7 +18,7 @@ curl -fsS http://127.0.0.1:18425/health
 
 | 账号 | 演示密码 | 业务操作 |
 |---|---|---|
-| `admin` | `admin-wangxu-demo` | 登记、修改夹具版次、冻结参考谱、确认独立封存、查审计 |
+| `admin` | `admin-wangxu-demo` | 登记、修改夹具版次、冻结参考谱、撤销标样批号、确认独立封存、查审计 |
 | `operator` | `operator-wangxu-demo` | 登记参考批空转读数、提交跑次、留拆机观察 |
 | `viewer` | `viewer-wangxu-demo` | 查询台架、参考集、实时状态和封存档案 |
 
@@ -46,20 +46,33 @@ curl -fsS http://127.0.0.1:18425/auth/login \
 | 参考谱 | `GET/POST /benches/{code}/revisions/{revision}/references`、`POST /benches/{code}/revisions/{revision}/freeze` |
 | 空转力矩 | `GET/POST /runs`、`GET /runs/{code}`、`GET /jobs/{job_id}` |
 | 复勘登记 | `POST /runs/{code}/teardown`、`POST /runs/{code}/seal`、`GET /runs/{code}/case` |
+| 标样召回 | `POST /reference-batches/{batch_code}/recall`、`GET /recalls`、`GET /recalls/{order_id}`、`POST /recalls/{order_id}/deliver` |
+
+## 标样混油召回
+
+送检发现标样混油时，班长按**标样批号**撤销，撤销与冻谱、冻跑次在同一事务提交，重试回到原召回单而不新增单。规则如下：
+
+- 凡用过该批号的参考谱立即停用（进入 `recalled_reference_traces`），其余批号的谱照常判分；已撤销批号不能再录入任何新谱。
+- 受影响的排队跑次**停判**：评分作业标记失败、读数照留、不再出分；正在计算的作业因作业状态校验也不会再出分。
+- 已出的分数（`torque_findings.revoked_at`）和已封袋的袋标（`sealed_run_packets.revoked_at`）标记停用，但读数、复勘原件与档案仍可查。
+- 受牵连跑次从撤销起不能再封新袋；拆机观察仍可补录。
+- 召回单先处于 `counting`，点齐受影响跑次和袋号后才能 `deliver` 给检修，交付幂等，重复交付返回 409。
+- 召回单按 `(批号, 原因)` 摘要幂等：同单重试走恢复路径，换原因重复撤销同一批号返回 409。
 
 ## 模型与状态
 
 同版次的冻结参考谱按记录号排序。特征向量使用张紧力、稳态力矩、相对稳态的启动力矩增加量和波动除以稳态力矩。用样本中位数和四分位距做稳健缩放，再拟合 RBF 核的一类 SVM，参数 `nu=0.1`、`gamma=scale`。边界距离小于零转人工拆机；距离和参考谱 SHA-256 与原跑次关联。不同润滑批次的真实分布需要单独校准，启动数据为固定种子 60213 生成的 48 条模拟正常样本及一台等待校准的台架。
 
-跑次阶段 `Phase` 为 `queued`、`routine`、`tear_down`、`reviewed`、`sealed`。复勘原因 `Cause` 依轴承游隙、滚道干涩、划痕或来源未证实分组。枚举在 `backend/domain/bench_policy.py` 定义，在 `backend/migrations/030_torque_runs.sql` 和 `040_teardown_records.sql` 约束。操作者必须先交拆机记录，班长才能使用不同账号封存。
+跑次阶段 `Phase` 为 `queued`、`routine`、`tear_down`、`reviewed`、`sealed`。复勘原因 `Cause` 依轴承游隙、滚道干涩、划痕或来源未证实分组。枚举在 `backend/domain/bench_policy.py` 定义，在 `backend/migrations/030_torque_runs.sql` 和 `040_teardown_records.sql` 约束。操作者必须先交拆机记录，班长才能使用不同账号封存。标样召回不改变跑次阶段，而是通过 `050_recall.sql` 的撤销批号、冻谱表和召回单，配合分数与袋标的 `revoked_at` 停用标记表达。评分只统计未停用的参考谱，有效谱不足 24 条、不足两个合格批或张紧读数少于四种时，该台架版次进入停用、拒绝新跑次和评分，直到重新校准。
 
 ## 工程布局
 
 | 路径 | 内容 |
 |---|---|
-| `backend/domain/` | 夹具、参考谱、力矩运行、模型、拆机档案 |
-| `backend/migrations/` | PostgreSQL 迁移及关联约束 |
+| `backend/domain/` | 夹具、参考谱、力矩运行、模型、拆机档案、标样召回（`recall.py`、`reference_state.py`、`recall_routes.py`） |
+| `backend/migrations/` | PostgreSQL 迁移及关联约束（`050_recall.sql` 为召回撤销与召回单） |
 | `backend/core/` | JWT、审计、请求标识、异常处理、任务队列与健康检查 |
+| `backend/tests/` | 召回规则的端到端 pytest 用例 |
 | `backend/scripts/seed_demo.py` | 可重放种子、数据内容指纹 |
 | `docker-compose.yml` 和 `gateway/` | 五服务部署及 HTTP 转发 |
 

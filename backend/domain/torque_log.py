@@ -6,7 +6,7 @@ from core.jobs import enqueue
 from domain.bench_policy import Code, Phase
 from domain.bench_registry import bench, fixture
 from domain.novelty_model import novelty
-from domain.reference_book import reference_rows
+from domain.reference_state import ensure_scorable_profile
 from domain.signals import TorqueSignal, check_conditions
 
 
@@ -30,6 +30,8 @@ def queue_run(conn, data, actor):
     setting = fixture(conn, data.bench_code, data.revision)
     if unit["latest_revision"] != data.revision or setting["frozen_at"] is None:
         raise DomainError(409, "Use the current fixture revision with its own frozen reference profile")
+    # A recalled profile cannot accept new runs until it is recalibrated with clean batches.
+    ensure_scorable_profile(conn, data.bench_code, data.revision)
     check_conditions(setting, data)
     job = enqueue(conn, "grade_torque_profile", {"code": data.code})
     row = conn.execute(
@@ -48,7 +50,10 @@ def classify_run(conn, code):
     row = run_record(conn, code, lock=True)
     if row["phase"] != Phase.QUEUED:
         raise DomainError(409, "Run has already been scored")
-    reference = reference_rows(conn, row["bench_code"], row["revision"])
+    job = conn.execute("SELECT status FROM jobs WHERE id=%s FOR UPDATE", (row["job_id"],)).fetchone()
+    if job["status"] != "queued":
+        raise DomainError(409, "Run scoring was halted by a reference batch recall; the reading is retained")
+    reference = ensure_scorable_profile(conn, row["bench_code"], row["revision"])
     margin, digest = novelty(reference, row)
     destination = Phase.TEAR_DOWN if margin < 0 else Phase.ROUTINE
     result = conn.execute(

@@ -21,9 +21,23 @@ def calibration(code: str, revision: int, _actor=Depends(allow())):
     with transaction() as conn:
         locked = fixture(conn, code, revision)["frozen_at"] is not None
         traces = reference_rows(conn, code, revision)
+        revoked_traces = conn.execute(
+            """
+            SELECT r.trace_code,r.batch_code,r.recalled_at
+            FROM recalled_reference_traces r
+            WHERE r.bench_code=%s AND r.revision=%s ORDER BY r.trace_code
+            """,
+            (code, revision),
+        ).fetchall()
         batches = sorted({row["batch_code"] for row in traces})
-        return {"bench": code, "revision": revision, "frozen": locked, "count": len(traces), "batches": batches,
-                "trace_preview": traces[:4]}
+        revoked_batches = sorted({row["batch_code"] for row in revoked_traces})
+        return {
+            "bench": code, "revision": revision, "frozen": locked,
+            "count": len(traces), "active_count": len(traces),
+            "revoked_count": len(revoked_traces),
+            "batches": batches, "revoked_batches": revoked_batches,
+            "trace_preview": traces[:4],
+        }
 
 
 @router.post("/references", status_code=201)
